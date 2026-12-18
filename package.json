@@ -12,7 +12,8 @@
   },
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test"
+    "test": "node --test",
+    "setup": "node src/setup.js"
   },
   "repository": {
     "type": "git",

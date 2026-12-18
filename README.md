@@ -24,14 +24,13 @@ Keys stay in environment variables. The gateway binds to `127.0.0.1` and require
 ## Quick start
 
 ```bash
-cp config.example.json config.json
-# edit config.json provider order/models
-export GATEWAY_TOKEN="$(openssl rand -base64 32)"
-export OPENCODE_API_KEY="..."
-export DEEPSEEK_API_KEY="..."
-export OPENROUTER_API_KEY="..."
-node src/server.js
+npm run setup
+# Writes config.json and a private .env (0600) with token + provider keys.
+set -a; source .env; set +a
+npm start
 ```
+
+Or configure manually: copy `config.example.json` to `config.json`, set `GATEWAY_TOKEN`, `OPENCODE_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY` in the environment, then run `node src/server.js`.
 
 Health:
 
