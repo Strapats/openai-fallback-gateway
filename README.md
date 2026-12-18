@@ -135,3 +135,7 @@ npm test
 ## License
 
 MIT
+
+## LLM / automation configuration
+
+See [LLM_SETUP.md](LLM_SETUP.md) for machine-friendly admin API endpoints, payload examples, and rules.
