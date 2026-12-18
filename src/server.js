@@ -25,14 +25,32 @@ if (!TOKEN) {
 const cooldowns = new Map();
 const counters = { requests: 0, byProvider: {}, failures: 0 };
 const budgetCfg = config.budget || {};
-const BUDGET_LIMITS = {
-  dailyRequests: Number(process.env.GATEWAY_DAILY_REQUEST_CAP || budgetCfg.dailyRequests || 150),
-  monthlyRequests: Number(process.env.GATEWAY_MONTHLY_REQUEST_CAP || budgetCfg.monthlyRequests || 2000),
-  dailyTokens: Number(process.env.GATEWAY_DAILY_TOKEN_CAP || budgetCfg.dailyTokens || 3000000),
-  monthlyTokens: Number(process.env.GATEWAY_MONTHLY_TOKEN_CAP || budgetCfg.monthlyTokens || 30000000),
-  dailyCostUsd: Number(process.env.GATEWAY_DAILY_COST_USD_CAP || budgetCfg.dailyCostUsd || 2),
-  monthlyCostUsd: Number(process.env.GATEWAY_MONTHLY_COST_USD_CAP || budgetCfg.monthlyCostUsd || 15),
-};
+const BUDGET_LIMIT_KEYS = ["dailyRequests", "monthlyRequests", "dailyTokens", "monthlyTokens", "dailyCostUsd", "monthlyCostUsd"];
+const BUDGET_LIMITS_PATH = process.env.GATEWAY_BUDGET_LIMITS || path.resolve(path.dirname(CONFIG_PATH), budgetCfg.stateFile ? budgetCfg.stateFile.replace(/state\.json$/, "limits.json") : "budget-limits.json");
+function defaultBudgetLimits() {
+  return {
+    dailyRequests: Number(process.env.GATEWAY_DAILY_REQUEST_CAP || budgetCfg.dailyRequests || 150),
+    monthlyRequests: Number(process.env.GATEWAY_MONTHLY_REQUEST_CAP || budgetCfg.monthlyRequests || 2000),
+    dailyTokens: Number(process.env.GATEWAY_DAILY_TOKEN_CAP || budgetCfg.dailyTokens || 3000000),
+    monthlyTokens: Number(process.env.GATEWAY_MONTHLY_TOKEN_CAP || budgetCfg.monthlyTokens || 30000000),
+    dailyCostUsd: Number(process.env.GATEWAY_DAILY_COST_USD_CAP || budgetCfg.dailyCostUsd || 2),
+    monthlyCostUsd: Number(process.env.GATEWAY_MONTHLY_COST_USD_CAP || budgetCfg.monthlyCostUsd || 15),
+  };
+}
+function loadBudgetLimits() {
+  const limits = defaultBudgetLimits();
+  try {
+    const parsed = JSON.parse(fs.readFileSync(BUDGET_LIMITS_PATH, "utf8"));
+    for (const key of BUDGET_LIMIT_KEYS) {
+      if (Number.isFinite(parsed[key]) && parsed[key] >= 0) limits[key] = Number(parsed[key]);
+    }
+  } catch {}
+  return limits;
+}
+function saveBudgetLimits() {
+  fs.writeFileSync(BUDGET_LIMITS_PATH, JSON.stringify(BUDGET_LIMITS, null, 2) + "\n", { mode: 0o600 });
+}
+let BUDGET_LIMITS = loadBudgetLimits();
 const BUDGET_PATH = process.env.GATEWAY_BUDGET_STATE || path.resolve(path.dirname(CONFIG_PATH), budgetCfg.stateFile || "budget-state.json");
 const todayKey = () => new Date().toISOString().slice(0, 10);
 const monthKey = () => new Date().toISOString().slice(0, 7);
@@ -152,6 +170,25 @@ function writeJson(res, status, body) {
   const payload = JSON.stringify(body);
   res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) });
   res.end(payload);
+}
+
+function adminPageHtml() {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Gateway Budget</title>
+<style>body{font-family:system-ui,sans-serif;max-width:680px;margin:2rem auto;padding:0 1rem}label{display:block;margin:.6rem 0}input{padding:.4rem;width:12rem}button{padding:.5rem 1rem;margin-top:1rem}pre{background:#f4f4f4;padding:1rem;overflow:auto}</style></head>
+<body><h1>Gateway Budget</h1>
+<p>Token: <input id="token" type="password" placeholder="GATEWAY_TOKEN" autocomplete="off"></p>
+<button id="load">Load</button> <button id="save">Save limits</button> <span id="msg"></span>
+<div id="fields"></div>
+<h3>Current usage</h3><pre id="usage">Load to view</pre>
+<script>
+const keys=["dailyRequests","monthlyRequests","dailyTokens","monthlyTokens","dailyCostUsd","monthlyCostUsd"];
+const tok=document.getElementById("token"), msg=document.getElementById("msg"), fields=document.getElementById("fields");
+tok.value=localStorage.getItem("gatewayToken")||"";
+function api(method,path,body){const t=tok.value.trim();localStorage.setItem("gatewayToken",t);return fetch(path,{method,headers:{Authorization:"Bearer "+t,"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined}).then(async r=>{const d=await r.json();if(!r.ok)throw new Error(d.error?.message||r.status);return d;});}
+function render(d){fields.innerHTML=keys.map(k=>'<label>'+k+' <input data-k="'+k+'" type="number" min="0" step="1" value="'+d.limits[k]+'"></label>').join("");document.getElementById("usage").textContent=JSON.stringify(d.usage,null,2);}
+document.getElementById("load").onclick=()=>api("GET","/admin/budget").then(render).catch(e=>msg.textContent=e.message);
+document.getElementById("save").onclick=()=>{const limits={};for(const k of keys){const v=Number(fields.querySelector('[data-k="'+k+'"]').value);if(!Number.isFinite(v)||v<0)return msg.textContent="Invalid "+k;limits[k]=v;}api("PUT","/admin/budget",{limits}).then(d=>{msg.textContent="Saved";render(d);}).catch(e=>msg.textContent=e.message);};
+</script></body></html>`;
 }
 
 function isCoolingDown(name) {
@@ -554,8 +591,38 @@ const server = http.createServer(async (req, res) => {
         budgetLimits: BUDGET_LIMITS,
       });
     }
+    if (url.pathname === "/admin" && req.method === "GET") {
+      const html = adminPageHtml();
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(html) });
+      res.end(html);
+      return;
+    }
     if (!checkAuth(req)) {
       return writeJson(res, 401, { error: { message: "Unauthorized" } });
+    }
+    if (url.pathname === "/admin/budget" && req.method === "GET") {
+      budget = loadBudget();
+      return writeJson(res, 200, { limits: BUDGET_LIMITS, usage: budget });
+    }
+    if (url.pathname === "/admin/budget" && req.method === "PUT") {
+      try {
+        const parsed = JSON.parse((await readBody(req)) || "{}");
+        const next = { ...BUDGET_LIMITS };
+        for (const key of BUDGET_LIMIT_KEYS) {
+          if (parsed.limits?.[key] !== undefined) {
+            const value = Number(parsed.limits[key]);
+            if (!Number.isFinite(value) || value < 0) throw new Error("Invalid " + key);
+            next[key] = value;
+          }
+        }
+        BUDGET_LIMITS = next;
+        saveBudgetLimits();
+        log({ event: "budget_limits_updated", limits: BUDGET_LIMITS });
+        budget = loadBudget();
+        return writeJson(res, 200, { limits: BUDGET_LIMITS, usage: budget });
+      } catch (err) {
+        return writeJson(res, 400, { error: { message: err instanceof Error ? err.message : "Invalid limits" } });
+      }
     }
     if (url.pathname === "/v1/models" && req.method === "GET") {
       return writeJson(res, 200, {

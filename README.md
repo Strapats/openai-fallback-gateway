@@ -8,6 +8,7 @@ It exposes:
 - `POST /v1/responses` (OpenAI Responses API adapter for Codex/Paperclip Runner)
 - `GET /v1/models`
 - `GET /healthz`
+- `GET /admin` — token-protected browser UI to view usage and edit budget limits live (`/admin/budget` GET/PUT)
 
 Keys stay in environment variables. The gateway binds to `127.0.0.1` and requires a bearer token.
 
@@ -101,6 +102,7 @@ For OpenAI Chat Completions clients, use `routing.protocol: "chat"` and a compat
 - Cooldowns: rate/quota 60s (or `Retry-After`), auth 5m, server/network 15s (configurable).
 - Logs provider, model mapping, latency, status and usage counters to `gateway.log`; no prompt/key logging.
 - Enforces persisted daily/monthly request, token and estimated-cost budgets; returns HTTP `429` with `budget_exceeded` when exceeded.
+- Admins can view usage and update limits at `/admin` (enter the gateway token); changes persist to `budget-limits.json` and apply without restart. Environment/config values provide defaults, persisted limits override them on restart.
 - `x-opencode-session` is forwarded/generated automatically when `sendSessionHeader` is enabled.
 
 ## systemd user service
