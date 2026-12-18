@@ -9,7 +9,15 @@
       "baseUrl": "https://opencode.ai/inference/go/openai/v1",
       "apiKeyEnv": "OPENCODE_API_KEY",
       "defaultModel": "deepseek-v4.1-flash",
-      "models": ["deepseek-v4.1-flash", "deepseek-v4-pro", "glm-5.3", "claude-haiku-5-5", "gpt-6-luna", "hy4-flash", "mimo-v2.6-flash"],
+      "models": [
+        "deepseek-v4.1-flash",
+        "deepseek-v4-pro",
+        "glm-5.3",
+        "claude-haiku-5-5",
+        "gpt-6-luna",
+        "hy4-flash",
+        "mimo-v2.6-flash"
+      ],
       "userAgent": "my-agent-gateway/1.0",
       "sendSessionHeader": true
     },
@@ -18,15 +26,51 @@
       "baseUrl": "https://api.deepseek.com",
       "apiKeyEnv": "DEEPSEEK_API_KEY",
       "defaultModel": "deepseek-flash",
-      "models": ["deepseek-flash", "deepseek-v4-pro"]
+      "models": [
+        "deepseek-flash",
+        "deepseek-v4-pro"
+      ]
     },
     {
       "name": "openrouter",
       "baseUrl": "https://openrouter.ai/api/v1",
       "apiKeyEnv": "OPENROUTER_API_KEY",
       "defaultModel": "qwen/qwen3.7-flash",
-      "models": ["qwen/qwen3.7-flash", "deepseek/deepseek-v4-flash", "deepseek/deepseek-v4.1-flash"],
-      "headers": { "X-Title": "OpenAI Fallback Gateway" }
+      "models": [
+        "qwen/qwen3.7-flash",
+        "deepseek/deepseek-v4-flash",
+        "deepseek/deepseek-v4.1-flash"
+      ],
+      "headers": {
+        "X-Title": "OpenAI Fallback Gateway"
+      },
+      "pricing": {
+        "inputPerM": 0.1,
+        "outputPerM": 0.5,
+        "perModel": {
+          "qwen/qwen3.7-flash": {
+            "input": 0.03,
+            "output": 0.13
+          },
+          "deepseek/deepseek-v4-flash": {
+            "input": 0.09,
+            "output": 0.18
+          },
+          "deepseek/deepseek-v4.1-flash": {
+            "input": 0.05,
+            "output": 0.48
+          }
+        }
+      }
     }
-  ]
+  ],
+  "budget": {
+    "dailyRequests": 150,
+    "monthlyRequests": 2000,
+    "dailyTokens": 3000000,
+    "monthlyTokens": 30000000,
+    "dailyCostUsd": 2,
+    "monthlyCostUsd": 15,
+    "stateFile": "budget-state.json"
+  }
 }

@@ -24,6 +24,74 @@ if (!TOKEN) {
 }
 const cooldowns = new Map();
 const counters = { requests: 0, byProvider: {}, failures: 0 };
+const budgetCfg = config.budget || {};
+const BUDGET_LIMITS = {
+  dailyRequests: Number(process.env.GATEWAY_DAILY_REQUEST_CAP || budgetCfg.dailyRequests || 150),
+  monthlyRequests: Number(process.env.GATEWAY_MONTHLY_REQUEST_CAP || budgetCfg.monthlyRequests || 2000),
+  dailyTokens: Number(process.env.GATEWAY_DAILY_TOKEN_CAP || budgetCfg.dailyTokens || 3000000),
+  monthlyTokens: Number(process.env.GATEWAY_MONTHLY_TOKEN_CAP || budgetCfg.monthlyTokens || 30000000),
+  dailyCostUsd: Number(process.env.GATEWAY_DAILY_COST_USD_CAP || budgetCfg.dailyCostUsd || 2),
+  monthlyCostUsd: Number(process.env.GATEWAY_MONTHLY_COST_USD_CAP || budgetCfg.monthlyCostUsd || 15),
+};
+const BUDGET_PATH = process.env.GATEWAY_BUDGET_STATE || path.resolve(path.dirname(CONFIG_PATH), budgetCfg.stateFile || "budget-state.json");
+const todayKey = () => new Date().toISOString().slice(0, 10);
+const monthKey = () => new Date().toISOString().slice(0, 7);
+function freshBudget() {
+  return { day: todayKey(), month: monthKey(), dailyRequests: 0, monthlyRequests: 0, dailyTokens: 0, monthlyTokens: 0, dailyCostUsd: 0, monthlyCostUsd: 0 };
+}
+function loadBudget() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(BUDGET_PATH, "utf8"));
+    const b = { ...freshBudget(), ...parsed };
+    if (b.day !== todayKey()) { b.day = todayKey(); b.dailyRequests = 0; b.dailyTokens = 0; b.dailyCostUsd = 0; }
+    if (b.month !== monthKey()) { b.month = monthKey(); b.monthlyRequests = 0; b.monthlyTokens = 0; b.monthlyCostUsd = 0; }
+    return b;
+  } catch { return freshBudget(); }
+}
+let budget = loadBudget();
+function saveBudget() {
+  try { fs.writeFileSync(BUDGET_PATH, JSON.stringify(budget, null, 2) + "\n", { mode: 0o600 }); } catch {}
+}
+function budgetBlockReason() {
+  if (budget.dailyRequests >= BUDGET_LIMITS.dailyRequests) return "daily request budget reached";
+  if (budget.monthlyRequests >= BUDGET_LIMITS.monthlyRequests) return "monthly request budget reached";
+  if (budget.dailyTokens >= BUDGET_LIMITS.dailyTokens) return "daily token budget reached";
+  if (budget.monthlyTokens >= BUDGET_LIMITS.monthlyTokens) return "monthly token budget reached";
+  return null;
+}
+function beginRequestBudget() {
+  budget = loadBudget();
+  const reason = budgetBlockReason();
+  if (reason) return reason;
+  budget.dailyRequests += 1;
+  budget.monthlyRequests += 1;
+  saveBudget();
+  return null;
+}
+function costBudgetBlocked() {
+  budget = loadBudget();
+  return budget.dailyCostUsd >= BUDGET_LIMITS.dailyCostUsd || budget.monthlyCostUsd >= BUDGET_LIMITS.monthlyCostUsd;
+}
+function recordUsageBudget(provider, mappedModel, usage) {
+  if (!usage || typeof usage !== "object") return;
+  const prompt = Number(usage.prompt_tokens || usage.input_tokens || 0);
+  const completion = Number(usage.completion_tokens || usage.output_tokens || 0);
+  const total = Number(usage.total_tokens || prompt + completion || 0);
+  if (!Number.isFinite(total) || total <= 0) return;
+  budget = loadBudget();
+  budget.dailyTokens += total;
+  budget.monthlyTokens += total;
+  if (provider.pricing) {
+    const p = provider.pricing;
+    const perModel = p.perModel?.[mappedModel];
+    const inputPerM = Number(perModel?.input ?? p.inputPerM ?? 0);
+    const outputPerM = Number(perModel?.output ?? p.outputPerM ?? 0);
+    const usd = (prompt / 1e6) * inputPerM + (completion / 1e6) * outputPerM;
+    budget.dailyCostUsd += usd;
+    budget.monthlyCostUsd += usd;
+  }
+  saveBudget();
+}
 
 function stripPrefixes(value) {
   let s = String(value || "").trim();
@@ -62,6 +130,7 @@ function loadProviders() {
     userAgent: p.userAgent || "openai-fallback-gateway/0.1.0",
     sendSessionHeader: p.sendSessionHeader !== false,
     headers: p.headers || {},
+    pricing: p.pricing || null,
     cooldownMs: {
       rateLimit: p.cooldownMs?.rateLimit ?? 60000,
       auth: p.cooldownMs?.auth ?? 300000,
@@ -150,6 +219,10 @@ async function handleChat(req, res) {
   const requestedModel = String(body.model || config.defaultPublicModel || "auto");
   const sessionId = sessionIdFrom(req, body);
   const attempts = [];
+  const budgetReason = beginRequestBudget();
+  if (budgetReason) {
+    return writeJson(res, 429, { error: { type: "budget_exceeded", message: `Gateway budget exceeded: ${budgetReason}`, budget, limits: BUDGET_LIMITS } });
+  }
 
   for (const provider of providers) {
     if (!provider.key) {
@@ -158,6 +231,10 @@ async function handleChat(req, res) {
     }
     if (isCoolingDown(provider.name)) {
       attempts.push({ provider: provider.name, skipped: "cooldown" });
+      continue;
+    }
+    if (provider.pricing && costBudgetBlocked()) {
+      attempts.push({ provider: provider.name, skipped: "budget_exceeded" });
       continue;
     }
     const mappedModel = provider.selectModel(requestedModel);
@@ -223,6 +300,7 @@ async function handleChat(req, res) {
     }
     let usage = null;
     try { const parsed = JSON.parse(text); usage = parsed.usage || null; } catch {}
+    recordUsageBudget(provider, mappedModel, usage);
     res.writeHead(200, { "Content-Type": contentType, "Content-Length": Buffer.byteLength(text) });
     res.end(text);
     log({ event: "success", provider: provider.name, requestedModel, mappedModel, status: 200, usage, ms: Date.now() - started });
@@ -405,10 +483,15 @@ async function handleResponses(req, res) {
   chatBodyBase.stream = false;
   const sessionId = sessionIdFrom(req, body);
   const attempts = [];
+  const budgetReason = beginRequestBudget();
+  if (budgetReason) {
+    return writeJson(res, 429, { error: { type: "budget_exceeded", message: `Gateway budget exceeded: ${budgetReason}`, budget, limits: BUDGET_LIMITS } });
+  }
 
   for (const provider of providers) {
     if (!provider.key) { attempts.push({ provider: provider.name, skipped: "missing_key" }); continue; }
     if (isCoolingDown(provider.name)) { attempts.push({ provider: provider.name, skipped: "cooldown" }); continue; }
+    if (provider.pricing && costBudgetBlocked()) { attempts.push({ provider: provider.name, skipped: "budget_exceeded" }); continue; }
     const mappedModel = provider.selectModel(requestedModel);
     const upstreamBody = { ...chatBodyBase, model: mappedModel };
     const controller = new AbortController();
@@ -447,6 +530,7 @@ async function handleResponses(req, res) {
       continue;
     }
     counters.byProvider[provider.name] = (counters.byProvider[provider.name] || 0) + 1;
+    recordUsageBudget(provider, mappedModel, chatJson.usage || null);
     const response = chatToResponse(chatJson, requestedModel, body);
     if (body.stream === true) writeResponsesStream(res, response);
     else writeJson(res, 200, response);
@@ -466,6 +550,8 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         providers: providers.map((p) => ({ name: p.name, configured: Boolean(p.key), cooldownUntil: cooldowns.get(p.name) && cooldowns.get(p.name) > Date.now() ? new Date(cooldowns.get(p.name)).toISOString() : null })),
         counters,
+        budget,
+        budgetLimits: BUDGET_LIMITS,
       });
     }
     if (!checkAuth(req)) {

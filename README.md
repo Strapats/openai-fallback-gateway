@@ -56,6 +56,8 @@ See `config.example.json`:
   - optional `headers`, `userAgent`, `sendSessionHeader`, `cooldownMs`
 - `publicModels` for `/v1/models`
 - `upstreamTimeoutMs` / env `GATEWAY_UPSTREAM_TIMEOUT_MS`
+- `budget`: daily/monthly request, token and estimated USD caps (persisted in `budget-state.json`; env overrides `GATEWAY_DAILY_REQUEST_CAP`, `GATEWAY_MONTHLY_REQUEST_CAP`, `GATEWAY_DAILY_TOKEN_CAP`, `GATEWAY_MONTHLY_TOKEN_CAP`, `GATEWAY_DAILY_COST_USD_CAP`, `GATEWAY_MONTHLY_COST_USD_CAP`)
+- `providers[].pricing`: optional per-1M-token input/output prices for estimated-cost caps (overall or `perModel`)
 
 ### Provider order example
 
@@ -98,6 +100,7 @@ For OpenAI Chat Completions clients, use `routing.protocol: "chat"` and a compat
 - Falls back on network errors/timeouts and 401/402/403/429/5xx.
 - Cooldowns: rate/quota 60s (or `Retry-After`), auth 5m, server/network 15s (configurable).
 - Logs provider, model mapping, latency, status and usage counters to `gateway.log`; no prompt/key logging.
+- Enforces persisted daily/monthly request, token and estimated-cost budgets; returns HTTP `429` with `budget_exceeded` when exceeded.
 - `x-opencode-session` is forwarded/generated automatically when `sendSessionHeader` is enabled.
 
 ## systemd user service
