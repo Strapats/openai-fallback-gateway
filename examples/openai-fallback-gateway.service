@@ -1,0 +1,14 @@
+[Unit]
+Description=OpenAI Fallback Gateway
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/openai-fallback-gateway
+EnvironmentFile=/path/to/openai-fallback-gateway/gateway.env
+ExecStart=/usr/bin/node /path/to/openai-fallback-gateway/src/server.js
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

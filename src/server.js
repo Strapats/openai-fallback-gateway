@@ -1,0 +1,494 @@
+#!/usr/bin/env node
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG_PATH = process.env.GATEWAY_CONFIG || path.join(process.cwd(), "config.json");
+if (!fs.existsSync(CONFIG_PATH)) {
+  console.error(`Gateway config not found: ${CONFIG_PATH}. Copy config.example.json to config.json or set GATEWAY_CONFIG.`);
+  process.exit(1);
+}
+const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+const HOST = config.host || "127.0.0.1";
+const PORT = Number(config.port || 8787);
+const TOKEN = process.env[config.gatewayTokenEnv || "GATEWAY_TOKEN"] || "";
+const LOG_PATH = process.env.GATEWAY_LOG || path.resolve(path.dirname(CONFIG_PATH), config.logFile || "gateway.log");
+const UPSTREAM_TIMEOUT_MS = Number(process.env.GATEWAY_UPSTREAM_TIMEOUT_MS || config.upstreamTimeoutMs || 180000);
+if (!TOKEN) {
+  console.error(`Missing gateway token env: ${config.gatewayTokenEnv || "GATEWAY_TOKEN"}`);
+  process.exit(1);
+}
+const cooldowns = new Map();
+const counters = { requests: 0, byProvider: {}, failures: 0 };
+
+function stripPrefixes(value) {
+  let s = String(value || "").trim();
+  for (let i = 0; i < 6; i++) {
+    const slash = s.indexOf("/");
+    if (slash <= 0) break;
+    const head = s.slice(0, slash);
+    if (["openrouter", "opencode-go", "opencode", "paperclip", "openai", "deepseek"].includes(head)) s = s.slice(slash + 1);
+    else break;
+  }
+  return s;
+}
+
+function selectModel(provider, requestedModel) {
+  const raw = String(requestedModel || "");
+  const stripped = stripPrefixes(raw);
+  const models = Array.isArray(provider.models) ? provider.models : [];
+  const match = models.find((id) => raw.includes(id) || stripped === id || stripped.includes(id));
+  if (match) return match;
+  if (provider.defaultModel) return provider.defaultModel;
+  if (models.length) return models[0];
+  return stripped || raw;
+}
+
+function loadProviders() {
+  const list = Array.isArray(config.providers) ? config.providers : [];
+  if (!list.length) throw new Error("Gateway config needs at least one provider");
+  return list.map((p) => ({
+    name: p.name,
+    baseUrl: String(p.baseUrl || "").replace(/\/+$/, ""),
+    url: `${String(p.baseUrl || "").replace(/\/+$/, "")}${p.chatCompletionsPath || "/chat/completions"}`,
+    key: process.env[p.apiKeyEnv] || "",
+    apiKeyEnv: p.apiKeyEnv,
+    models: p.models || [],
+    defaultModel: p.defaultModel || "",
+    userAgent: p.userAgent || "openai-fallback-gateway/0.1.0",
+    sendSessionHeader: p.sendSessionHeader !== false,
+    headers: p.headers || {},
+    cooldownMs: {
+      rateLimit: p.cooldownMs?.rateLimit ?? 60000,
+      auth: p.cooldownMs?.auth ?? 300000,
+      server: p.cooldownMs?.server ?? 15000,
+      network: p.cooldownMs?.network ?? 15000,
+    },
+    selectModel: (model) => selectModel(p, model),
+  }));
+}
+const providers = loadProviders();
+
+function log(entry) {
+  const line = JSON.stringify({ ts: new Date().toISOString(), ...entry });
+  try { fs.appendFileSync(LOG_PATH, line + "\n", { mode: 0o600 }); } catch {}
+  try { console.log(line); } catch {}
+}
+
+function writeJson(res, status, body) {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) });
+  res.end(payload);
+}
+
+function isCoolingDown(name) {
+  const until = cooldowns.get(name) || 0;
+  return Number.isFinite(until) && until > Date.now();
+}
+
+function setCooldown(name, ms) {
+  cooldowns.set(name, Date.now() + ms);
+}
+
+function retryAfterMs(resp) {
+  const raw = resp.headers.get("retry-after");
+  if (!raw) return null;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, 300_000);
+  const date = Date.parse(raw);
+  if (Number.isFinite(date)) return Math.min(Math.max(1000, date - Date.now()), 300_000);
+  return null;
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > 8 * 1024 * 1024) {
+        reject(Object.assign(new Error("Request body too large"), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+function checkAuth(req) {
+  const auth = req.headers.authorization || "";
+  return auth === `Bearer ${TOKEN}`;
+}
+
+function sessionIdFrom(req, body) {
+  const direct = req.headers["x-opencode-session"] || req.headers["x-session-id"] || req.headers["x-paperclip-run-id"];
+  if (typeof direct === "string" && direct.trim()) return direct.trim().slice(0, 200);
+  if (typeof body?.session_id === "string" && body.session_id.trim()) return body.session_id.trim().slice(0, 200);
+  return `fallback-gateway-${randomUUID()}`;
+}
+
+async function handleChat(req, res) {
+  const started = Date.now();
+  counters.requests += 1;
+  let body;
+  try {
+    const raw = await readBody(req);
+    body = JSON.parse(raw || "{}");
+  } catch (err) {
+    return writeJson(res, err.statusCode || 400, { error: { message: "Invalid JSON request body" } });
+  }
+  if (!body || typeof body !== "object" || !Array.isArray(body.messages)) {
+    return writeJson(res, 400, { error: { message: "messages array is required" } });
+  }
+  const requestedModel = String(body.model || config.defaultPublicModel || "auto");
+  const sessionId = sessionIdFrom(req, body);
+  const attempts = [];
+
+  for (const provider of providers) {
+    if (!provider.key) {
+      attempts.push({ provider: provider.name, skipped: "missing_key" });
+      continue;
+    }
+    if (isCoolingDown(provider.name)) {
+      attempts.push({ provider: provider.name, skipped: "cooldown" });
+      continue;
+    }
+    const mappedModel = provider.selectModel(requestedModel);
+    const upstreamBody = { ...body, model: mappedModel };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    let upstream;
+    try {
+      upstream = await fetch(provider.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: body.stream ? "text/event-stream" : "application/json",
+          "User-Agent": provider.userAgent,
+          ...(provider.sendSessionHeader ? { "x-opencode-session": sessionId } : {}),
+          Authorization: `Bearer ${provider.key}`,
+          ...provider.headers,
+        },
+        body: JSON.stringify(upstreamBody),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      const msg = err instanceof Error ? err.message : String(err);
+      attempts.push({ provider: provider.name, model: mappedModel, error: msg.slice(0, 200) });
+      setCooldown(provider.name, provider.cooldownMs.network);
+      log({ event: "upstream_error", provider: provider.name, requestedModel, mappedModel, error: msg.slice(0, 200), ms: Date.now() - started });
+      continue;
+    }
+    clearTimeout(timer);
+
+    if (!upstream.ok) {
+      const retryMs = retryAfterMs(upstream);
+      let snippet = "";
+      try { snippet = (await upstream.text()).slice(0, 400); } catch {}
+      attempts.push({ provider: provider.name, model: mappedModel, status: upstream.status, error: snippet });
+      if ([429, 402].includes(upstream.status)) setCooldown(provider.name, retryMs || provider.cooldownMs.rateLimit);
+      else if ([401, 403].includes(upstream.status)) setCooldown(provider.name, provider.cooldownMs.auth);
+      else if (upstream.status >= 500) setCooldown(provider.name, provider.cooldownMs.network);
+      log({ event: "upstream_http_error", provider: provider.name, requestedModel, mappedModel, status: upstream.status, ms: Date.now() - started });
+      continue;
+    }
+
+    counters.byProvider[provider.name] = (counters.byProvider[provider.name] || 0) + 1;
+    const contentType = upstream.headers.get("content-type") || (body.stream ? "text/event-stream" : "application/json");
+    if (body.stream) {
+      res.writeHead(200, { "Content-Type": contentType, "Cache-Control": "no-cache", Connection: "keep-alive" });
+      if (!upstream.body) { res.end(); return; }
+      try {
+        const nodeStream = Readable.fromWeb(upstream.body);
+        nodeStream.on("error", () => { try { res.end(); } catch {} });
+        nodeStream.pipe(res);
+      } catch {
+        res.end();
+      }
+      log({ event: "success", provider: provider.name, requestedModel, mappedModel, stream: true, ms: Date.now() - started });
+      return;
+    }
+    let text;
+    try { text = await upstream.text(); } catch (err) {
+      attempts.push({ provider: provider.name, model: mappedModel, error: "body_read_failed" });
+      continue;
+    }
+    let usage = null;
+    try { const parsed = JSON.parse(text); usage = parsed.usage || null; } catch {}
+    res.writeHead(200, { "Content-Type": contentType, "Content-Length": Buffer.byteLength(text) });
+    res.end(text);
+    log({ event: "success", provider: provider.name, requestedModel, mappedModel, status: 200, usage, ms: Date.now() - started });
+    return;
+  }
+
+  counters.failures += 1;
+  log({ event: "all_failed", requestedModel, attempts, ms: Date.now() - started });
+  writeJson(res, 502, { error: { message: "All configured providers failed", attempts } });
+}
+
+
+function contentToText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((part) => {
+    if (typeof part === "string") return part;
+    if (!part || typeof part !== "object") return "";
+    return part.text ?? part.input_text ?? part.output_text ?? part.content ?? "";
+  }).join("");
+}
+
+function responsesToChat(body) {
+  const messages = [];
+  if (typeof body.instructions === "string" && body.instructions.trim()) {
+    messages.push({ role: "system", content: body.instructions });
+  }
+  const input = body.input;
+  if (typeof input === "string") {
+    messages.push({ role: "user", content: input });
+  } else if (Array.isArray(input)) {
+    for (const item of input) {
+      if (!item || typeof item !== "object") continue;
+      if (item.type === "message" || item.role) {
+        const role = ["developer", "system"].includes(item.role) ? "system" : item.role === "assistant" ? "assistant" : item.role === "tool" ? "tool" : "user";
+        if (role === "tool") {
+          messages.push({ role: "tool", tool_call_id: item.tool_call_id || item.call_id || item.id || "", content: contentToText(item.content) });
+        } else {
+          messages.push({ role, content: contentToText(item.content) });
+        }
+      } else if (item.type === "function_call" || item.type === "custom_tool_call") {
+        const call = {
+          id: item.call_id || item.id || `call_${randomUUID().replace(/-/g, "")}`,
+          type: "function",
+          function: { name: item.name || "", arguments: item.type === "custom_tool_call" ? JSON.stringify({ input: item.input ?? "" }) : (item.arguments || "{}") },
+        };
+        const last = messages[messages.length - 1];
+        if (last && last.role === "assistant" && Array.isArray(last.tool_calls)) last.tool_calls.push(call);
+        else messages.push({ role: "assistant", content: null, tool_calls: [call] });
+      } else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
+        const output = typeof item.output === "string" ? item.output : JSON.stringify(item.output ?? "");
+        messages.push({ role: "tool", tool_call_id: item.call_id || item.id || "", content: output });
+      }
+    }
+  }
+  const chat = { model: body.model, messages };
+  if (Array.isArray(body.tools)) {
+    const tools = body.tools
+      .filter((t) => t && t.type === "function" && t.name)
+      .map((t) => ({ type: "function", function: { name: t.name, description: t.description || "", parameters: t.parameters || { type: "object", properties: {} }, ...(t.strict !== undefined ? { strict: t.strict } : {}) } }));
+    if (tools.length) chat.tools = tools;
+  }
+  if (body.tool_choice !== undefined) {
+    if (typeof body.tool_choice === "string") chat.tool_choice = body.tool_choice;
+    else if (body.tool_choice && body.tool_choice.type === "function" && body.tool_choice.name) chat.tool_choice = { type: "function", function: { name: body.tool_choice.name } };
+  }
+  if (typeof body.max_output_tokens === "number") chat.max_tokens = body.max_output_tokens;
+  else if (typeof body.max_tokens === "number") chat.max_tokens = body.max_tokens;
+  if (typeof body.temperature === "number") chat.temperature = body.temperature;
+  if (typeof body.top_p === "number") chat.top_p = body.top_p;
+  if (typeof body.parallel_tool_calls === "boolean") chat.parallel_tool_calls = body.parallel_tool_calls;
+  if (typeof body.user === "string") chat.user = body.user;
+  return chat;
+}
+
+function chatToResponse(chatJson, requestedModel, body) {
+  const choice = Array.isArray(chatJson.choices) ? chatJson.choices[0] : null;
+  const message = choice?.message || {};
+  const output = [];
+  if (typeof message.content === "string" && message.content.length > 0) {
+    output.push({
+      id: `msg_${randomUUID().replace(/-/g, "")}`,
+      type: "message",
+      status: "completed",
+      role: "assistant",
+      content: [{ type: "output_text", text: message.content, annotations: [] }],
+    });
+  }
+  if (Array.isArray(message.tool_calls)) {
+    for (const tc of message.tool_calls) {
+      output.push({
+        id: `fc_${randomUUID().replace(/-/g, "")}`,
+        type: "function_call",
+        status: "completed",
+        call_id: tc.id || `call_${randomUUID().replace(/-/g, "")}`,
+        name: tc.function?.name || "",
+        arguments: tc.function?.arguments || "{}",
+      });
+    }
+  }
+  if (!output.length) {
+    output.push({ id: `msg_${randomUUID().replace(/-/g, "")}`, type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: "", annotations: [] }] });
+  }
+  const u = chatJson.usage || {};
+  return {
+    id: `resp_${randomUUID().replace(/-/g, "")}`,
+    object: "response",
+    created_at: Math.floor(Date.now() / 1000),
+    status: "completed",
+    error: null,
+    incomplete_details: null,
+    instructions: body.instructions ?? null,
+    max_output_tokens: body.max_output_tokens ?? null,
+    model: requestedModel,
+    output,
+    parallel_tool_calls: body.parallel_tool_calls ?? true,
+    previous_response_id: body.previous_response_id ?? null,
+    reasoning: body.reasoning ?? { effort: null, summary: null },
+    store: false,
+    temperature: body.temperature ?? null,
+    text: { format: { type: "text" } },
+    tool_choice: body.tool_choice ?? "auto",
+    tools: body.tools ?? [],
+    top_p: body.top_p ?? null,
+    truncation: body.truncation ?? "disabled",
+    usage: {
+      input_tokens: u.prompt_tokens ?? 0,
+      input_tokens_details: { cached_tokens: u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0 },
+      output_tokens: u.completion_tokens ?? 0,
+      output_tokens_details: { reasoning_tokens: u.completion_tokens_details?.reasoning_tokens ?? 0 },
+      total_tokens: u.total_tokens ?? 0,
+    },
+    user: body.user ?? null,
+    metadata: body.metadata ?? {},
+  };
+}
+
+function writeResponsesStream(res, response) {
+  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+  let seq = 0;
+  const send = (type, payload) => {
+    res.write(`event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...payload })}\n\n`);
+  };
+  const inProgress = { ...response, status: "in_progress", output: [] };
+  send("response.created", { response: inProgress });
+  send("response.in_progress", { response: inProgress });
+  response.output.forEach((item, outputIndex) => {
+    if (item.type === "message") {
+      send("response.output_item.added", { output_index: outputIndex, item: { ...item, status: "in_progress", content: [] } });
+      send("response.content_part.added", { item_id: item.id, output_index: outputIndex, content_index: 0, part: { type: "output_text", text: "", annotations: [] } });
+      const text = item.content?.[0]?.text || "";
+      if (text) send("response.output_text.delta", { item_id: item.id, output_index: outputIndex, content_index: 0, delta: text });
+      send("response.output_text.done", { item_id: item.id, output_index: outputIndex, content_index: 0, text });
+      send("response.content_part.done", { item_id: item.id, output_index: outputIndex, content_index: 0, part: item.content?.[0] || { type: "output_text", text, annotations: [] } });
+      send("response.output_item.done", { output_index: outputIndex, item });
+    } else if (item.type === "function_call") {
+      send("response.output_item.added", { output_index: outputIndex, item: { ...item, status: "in_progress", arguments: "" } });
+      send("response.function_call_arguments.delta", { item_id: item.id, output_index: outputIndex, delta: item.arguments });
+      send("response.function_call_arguments.done", { item_id: item.id, output_index: outputIndex, arguments: item.arguments });
+      send("response.output_item.done", { output_index: outputIndex, item });
+    } else {
+      send("response.output_item.done", { output_index: outputIndex, item });
+    }
+  });
+  send("response.completed", { response });
+  res.end();
+}
+
+async function handleResponses(req, res) {
+  const started = Date.now();
+  counters.requests += 1;
+  let body;
+  try { body = JSON.parse((await readBody(req)) || "{}"); }
+  catch { return writeJson(res, 400, { error: { message: "Invalid JSON request body" } }); }
+  if (!body || typeof body !== "object" || (typeof body.input !== "string" && !Array.isArray(body.input))) {
+    return writeJson(res, 400, { error: { message: "input is required" } });
+  }
+  const requestedModel = String(body.model || config.defaultPublicModel || "auto");
+  const chatBodyBase = responsesToChat(body);
+  chatBodyBase.stream = false;
+  const sessionId = sessionIdFrom(req, body);
+  const attempts = [];
+
+  for (const provider of providers) {
+    if (!provider.key) { attempts.push({ provider: provider.name, skipped: "missing_key" }); continue; }
+    if (isCoolingDown(provider.name)) { attempts.push({ provider: provider.name, skipped: "cooldown" }); continue; }
+    const mappedModel = provider.selectModel(requestedModel);
+    const upstreamBody = { ...chatBodyBase, model: mappedModel };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    let upstream;
+    try {
+      upstream = await fetch(provider.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json", "User-Agent": provider.userAgent, ...(provider.sendSessionHeader ? { "x-opencode-session": sessionId } : {}), Authorization: `Bearer ${provider.key}`, ...provider.headers },
+        body: JSON.stringify(upstreamBody),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      const msg = err instanceof Error ? err.message : String(err);
+      attempts.push({ provider: provider.name, model: mappedModel, error: msg.slice(0, 200) });
+      setCooldown(provider.name, provider.cooldownMs.network);
+      log({ event: "responses_upstream_error", provider: provider.name, requestedModel, mappedModel, error: msg.slice(0, 200), ms: Date.now() - started });
+      continue;
+    }
+    clearTimeout(timer);
+    if (!upstream.ok) {
+      const retryMs = retryAfterMs(upstream);
+      let snippet = "";
+      try { snippet = (await upstream.text()).slice(0, 400); } catch {}
+      attempts.push({ provider: provider.name, model: mappedModel, status: upstream.status, error: snippet });
+      if ([429, 402].includes(upstream.status)) setCooldown(provider.name, retryMs || provider.cooldownMs.rateLimit);
+      else if ([401, 403].includes(upstream.status)) setCooldown(provider.name, provider.cooldownMs.auth);
+      else if (upstream.status >= 500) setCooldown(provider.name, provider.cooldownMs.network);
+      log({ event: "responses_upstream_http_error", provider: provider.name, requestedModel, mappedModel, status: upstream.status, ms: Date.now() - started });
+      continue;
+    }
+    let chatJson;
+    try { chatJson = await upstream.json(); } catch {
+      attempts.push({ provider: provider.name, model: mappedModel, error: "invalid_json" });
+      continue;
+    }
+    counters.byProvider[provider.name] = (counters.byProvider[provider.name] || 0) + 1;
+    const response = chatToResponse(chatJson, requestedModel, body);
+    if (body.stream === true) writeResponsesStream(res, response);
+    else writeJson(res, 200, response);
+    log({ event: "responses_success", provider: provider.name, requestedModel, mappedModel, stream: body.stream === true, usage: chatJson.usage || null, ms: Date.now() - started });
+    return;
+  }
+  counters.failures += 1;
+  log({ event: "responses_all_failed", requestedModel, attempts, ms: Date.now() - started });
+  writeJson(res, 502, { error: { message: "All configured providers failed", attempts } });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url || "/", `http://${HOST}:${PORT}`);
+    if (url.pathname === "/healthz" && req.method === "GET") {
+      return writeJson(res, 200, {
+        ok: true,
+        providers: providers.map((p) => ({ name: p.name, configured: Boolean(p.key), cooldownUntil: cooldowns.get(p.name) && cooldowns.get(p.name) > Date.now() ? new Date(cooldowns.get(p.name)).toISOString() : null })),
+        counters,
+      });
+    }
+    if (!checkAuth(req)) {
+      return writeJson(res, 401, { error: { message: "Unauthorized" } });
+    }
+    if (url.pathname === "/v1/models" && req.method === "GET") {
+      return writeJson(res, 200, {
+        object: "list",
+        data: (config.publicModels || ["auto"]).map((id) => ({ id, object: "model", owned_by: "openai-fallback-gateway" })),
+      });
+    }
+    if (url.pathname === "/v1/chat/completions" && req.method === "POST") {
+      return await handleChat(req, res);
+    }
+    if (url.pathname === "/v1/responses" && req.method === "POST") {
+      return await handleResponses(req, res);
+    }
+    writeJson(res, 404, { error: { message: "Not found" } });
+  } catch (err) {
+    try { writeJson(res, 500, { error: { message: "Internal gateway error" } }); } catch {}
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  log({ event: "started", host: HOST, port: PORT, providers: providers.map((p) => p.name) });
+});

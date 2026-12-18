@@ -1,0 +1,32 @@
+{
+  "host": "127.0.0.1",
+  "port": 8787,
+  "gatewayTokenEnv": "GATEWAY_TOKEN",
+  "upstreamTimeoutMs": 180000,
+  "providers": [
+    {
+      "name": "opencode-go",
+      "baseUrl": "https://opencode.ai/inference/go/openai/v1",
+      "apiKeyEnv": "OPENCODE_API_KEY",
+      "defaultModel": "deepseek-v4.1-flash",
+      "models": ["deepseek-v4.1-flash", "deepseek-v4-pro", "glm-5.3", "claude-haiku-5-5", "gpt-6-luna", "hy4-flash", "mimo-v2.6-flash"],
+      "userAgent": "my-agent-gateway/1.0",
+      "sendSessionHeader": true
+    },
+    {
+      "name": "deepseek",
+      "baseUrl": "https://api.deepseek.com",
+      "apiKeyEnv": "DEEPSEEK_API_KEY",
+      "defaultModel": "deepseek-flash",
+      "models": ["deepseek-flash", "deepseek-v4-pro"]
+    },
+    {
+      "name": "openrouter",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "apiKeyEnv": "OPENROUTER_API_KEY",
+      "defaultModel": "qwen/qwen3.7-flash",
+      "models": ["qwen/qwen3.7-flash", "deepseek/deepseek-v4-flash", "deepseek/deepseek-v4.1-flash"],
+      "headers": { "X-Title": "OpenAI Fallback Gateway" }
+    }
+  ]
+}

@@ -1,0 +1,127 @@
+# OpenAI Fallback Gateway
+
+A small local **OpenAI-compatible gateway** that tries an ordered list of API-key providers and automatically falls back when one is rate-limited, out of quota, unauthorized, or unavailable.
+
+It exposes:
+
+- `POST /v1/chat/completions` (OpenAI Chat Completions proxy, streaming and non-streaming)
+- `POST /v1/responses` (OpenAI Responses API adapter for Codex/Paperclip Runner)
+- `GET /v1/models`
+- `GET /healthz`
+
+Keys stay in environment variables. The gateway binds to `127.0.0.1` and requires a bearer token.
+
+## Use cases
+
+- Put a prepaid subscription API (e.g. OpenCode Go) before a prepaid API (e.g. DeepSeek) and a pay-as-you-go API (e.g. OpenRouter).
+- Plug it into Paperclip as a local `openai` AI connection with `routing.kind: "local"` and add it to a Paperclip AI connection pool.
+- Keep provider-specific model aliases/config out of agent prompts.
+
+## Quick start
+
+```bash
+cp config.example.json config.json
+# edit config.json provider order/models
+export GATEWAY_TOKEN="$(openssl rand -base64 32)"
+export OPENCODE_API_KEY="..."
+export DEEPSEEK_API_KEY="..."
+export OPENROUTER_API_KEY="..."
+node src/server.js
+```
+
+Health:
+
+```bash
+curl http://127.0.0.1:8787/healthz
+```
+
+Chat:
+
+```bash
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Say hi"}]}'
+```
+
+## Configuration
+
+See `config.example.json`:
+
+- `host` (default `127.0.0.1`), `port` (default `8787`)
+- `gatewayTokenEnv` (default `GATEWAY_TOKEN`)
+- `providers[]` in priority order:
+  - `name`, `baseUrl`, `apiKeyEnv`
+  - `models[]` and `defaultModel` (model alias matching)
+  - optional `headers`, `userAgent`, `sendSessionHeader`, `cooldownMs`
+- `publicModels` for `/v1/models`
+- `upstreamTimeoutMs` / env `GATEWAY_UPSTREAM_TIMEOUT_MS`
+
+### Provider order example
+
+```json
+[
+  { "name": "opencode-go", "baseUrl": "https://opencode.ai/inference/go/openai/v1", "apiKeyEnv": "OPENCODE_API_KEY", "defaultModel": "deepseek-v4.1-flash" },
+  { "name": "deepseek", "baseUrl": "https://api.deepseek.com", "apiKeyEnv": "DEEPSEEK_API_KEY", "defaultModel": "deepseek-flash" },
+  { "name": "openrouter", "baseUrl": "https://openrouter.ai/api/v1", "apiKeyEnv": "OPENROUTER_API_KEY", "defaultModel": "qwen/qwen3.7-flash" }
+]
+```
+
+## Paperclip integration
+
+Create a shared AI connection in Paperclip:
+
+```json
+{
+  "provider": "openai",
+  "method": "api_key",
+  "ownership": "shared",
+  "name": "Local Fallback Gateway",
+  "apiKey": "<GATEWAY_TOKEN>",
+  "routing": {
+    "kind": "local",
+    "protocol": "responses",
+    "baseUrl": "http://127.0.0.1:8787/v1",
+    "auth": "bearer",
+    "models": [{ "id": "gpt-6-astra" }]
+  }
+}
+```
+
+Then add it as a pool member with profile `{ "provider": "codex", "model": "gpt-6-astra" }`.
+
+For OpenAI Chat Completions clients, use `routing.protocol: "chat"` and a compatible `opencode` profile/client.
+
+## Behavior
+
+- Tries providers in order; skips providers with missing keys or active cooldowns.
+- Falls back on network errors/timeouts and 401/402/403/429/5xx.
+- Cooldowns: rate/quota 60s (or `Retry-After`), auth 5m, server/network 15s (configurable).
+- Logs provider, model mapping, latency, status and usage counters to `gateway.log`; no prompt/key logging.
+- `x-opencode-session` is forwarded/generated automatically when `sendSessionHeader` is enabled.
+
+## systemd user service
+
+```ini
+[Unit]
+Description=OpenAI Fallback Gateway
+
+[Service]
+WorkingDirectory=%h/src/openai-fallback-gateway
+EnvironmentFile=%h/.config/openai-fallback-gateway.env
+ExecStart=/usr/bin/env node src/server.js
+Restart=always
+
+[Install]
+WantedBy=default.target
+```
+
+## Test
+
+```bash
+npm test
+```
+
+## License
+
+MIT

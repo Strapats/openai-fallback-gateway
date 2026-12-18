@@ -1,0 +1,35 @@
+{
+  "name": "openai-fallback-gateway",
+  "version": "0.1.0",
+  "description": "Local OpenAI-compatible gateway that falls back across ordered API-key providers (Chat Completions + Responses).",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "bin": {
+    "openai-fallback-gateway": "./src/server.js"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Strapats/openai-fallback-gateway.git"
+  },
+  "homepage": "https://github.com/Strapats/openai-fallback-gateway#readme",
+  "bugs": {
+    "url": "https://github.com/Strapats/openai-fallback-gateway/issues"
+  },
+  "keywords": [
+    "openai",
+    "gateway",
+    "fallback",
+    "failover",
+    "opencode-go",
+    "deepseek",
+    "openrouter",
+    "paperclip"
+  ]
+}
