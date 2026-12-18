@@ -16,8 +16,9 @@ const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
 const HOST = config.host || "127.0.0.1";
 const PORT = Number(config.port || 8787);
 const TOKEN = process.env[config.gatewayTokenEnv || "GATEWAY_TOKEN"] || "";
-const LOG_PATH = process.env.GATEWAY_LOG || path.resolve(path.dirname(CONFIG_PATH), config.logFile || "gateway.log");
-const UPSTREAM_TIMEOUT_MS = Number(process.env.GATEWAY_UPSTREAM_TIMEOUT_MS || config.upstreamTimeoutMs || 180000);
+const DEFAULT_LOG_PATH = process.env.GATEWAY_LOG || path.resolve(path.dirname(CONFIG_PATH), config.logFile || "gateway.log");
+let LOG_PATH = DEFAULT_LOG_PATH;
+const DEFAULT_UPSTREAM_TIMEOUT_MS = Number(process.env.GATEWAY_UPSTREAM_TIMEOUT_MS || config.upstreamTimeoutMs || 180000);
 if (!TOKEN) {
   console.error(`Missing gateway token env: ${config.gatewayTokenEnv || "GATEWAY_TOKEN"}`);
   process.exit(1);
@@ -124,6 +125,14 @@ function stripPrefixes(value) {
 }
 
 function selectModel(provider, requestedModel) {
+  const configured = SETTINGS?.modelRules?.[provider.name];
+  if (configured) {
+    const needle = String(requestedModel || "").toLowerCase();
+    for (const rule of configured.rules || []) {
+      if (rule.contains && needle.includes(String(rule.contains).toLowerCase())) return rule.target;
+    }
+    if (configured.fallback) return configured.fallback;
+  }
   const raw = String(requestedModel || "");
   const stripped = stripPrefixes(raw);
   const models = Array.isArray(provider.models) ? provider.models : [];
@@ -158,7 +167,207 @@ function loadProviders() {
     selectModel: (model) => selectModel(p, model),
   }));
 }
-const providers = loadProviders();
+const baseProviders = loadProviders();
+const baseProviderNames = () => baseProviders.map((provider) => provider.name);
+const SETTINGS_PATH = process.env.GATEWAY_SETTINGS_PATH || path.resolve(path.dirname(CONFIG_PATH), config.settingsFile || "gateway-settings.json");
+const COOLDOWN_KINDS = ["rateLimit", "authError", "serverError", "networkError"];
+const DEFAULT_COOLDOWN_SECONDS = { rateLimit: 60, authError: 300, serverError: 15, networkError: 15 };
+
+function defaultModelRulesFor(provider) {
+  const models = Array.isArray(provider.models) && provider.models.length ? provider.models : (provider.defaultModel ? [provider.defaultModel] : []);
+  return {
+    fallback: provider.defaultModel || models[0] || "",
+    rules: models.map((id) => ({ contains: id, target: id })),
+  };
+}
+
+function defaultModelRules() {
+  const out = {};
+  for (const provider of baseProviders) out[provider.name] = defaultModelRulesFor(provider);
+  return out;
+}
+
+function normalizeModelRules(raw, names) {
+  const defaults = defaultModelRules();
+  const out = {};
+  for (const name of names) {
+    const fallbackDefault = defaults[name] || { fallback: "", rules: [] };
+    const source = raw && typeof raw === "object" && raw[name] && typeof raw[name] === "object" ? raw[name] : null;
+    const fallback = source && typeof source.fallback === "string" && source.fallback.trim()
+      ? source.fallback.trim()
+      : fallbackDefault.fallback;
+    const rules = [];
+    if (source && Array.isArray(source.rules)) {
+      for (const rule of source.rules) {
+        if (!rule || typeof rule !== "object") continue;
+        const contains = typeof rule.contains === "string" ? rule.contains.trim() : "";
+        const target = typeof rule.target === "string" ? rule.target.trim() : "";
+        if (contains && target) rules.push({ contains, target });
+        if (rules.length >= 50) break;
+      }
+    } else {
+      for (const rule of fallbackDefault.rules) rules.push({ ...rule });
+    }
+    out[name] = { fallback, rules };
+  }
+  return out;
+}
+
+function normalizeCustomProviders(raw) {
+  const out = [];
+  const seen = new Set(baseProviderNames());
+  if (!Array.isArray(raw)) return out;
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const name = String(entry.name || "").trim();
+    const chatCompletionsUrl = String(entry.chatCompletionsUrl || "").trim();
+    const apiKeyEnv = String(entry.apiKeyEnv || "").trim().toUpperCase();
+    if (!/^[a-z0-9][a-z0-9._-]{0,40}$/.test(name)) continue;
+    if (seen.has(name)) continue;
+    if (!/^https?:\/\//i.test(chatCompletionsUrl)) continue;
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(apiKeyEnv)) continue;
+    seen.add(name);
+    out.push({ name, chatCompletionsUrl, apiKeyEnv });
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+function customProviderDefinition(entry) {
+  return {
+    name: entry.name,
+    baseUrl: entry.chatCompletionsUrl,
+    url: entry.chatCompletionsUrl,
+    key: process.env[entry.apiKeyEnv] || "",
+    apiKeyEnv: entry.apiKeyEnv,
+    models: [],
+    defaultModel: "",
+    userAgent: "openai-fallback-gateway/0.1.0",
+    sendSessionHeader: true,
+    headers: {},
+    pricing: null,
+    cooldownMs: { rateLimit: 60000, auth: 300000, server: 15000, network: 15000 },
+    custom: true,
+    selectModel: (model) => {
+      const configured = SETTINGS?.modelRules?.[entry.name];
+      if (configured) {
+        const needle = String(model || "").toLowerCase();
+        for (const rule of configured.rules || []) {
+          if (rule.contains && needle.includes(String(rule.contains).toLowerCase())) return rule.target;
+        }
+        return configured.fallback || "";
+      }
+      return String(model || "");
+    },
+  };
+}
+
+let SETTINGS = null;
+let providers = [];
+
+function defaultGatewaySettings() {
+  return {
+    providerOrder: baseProviderNames(),
+    disabledProviders: [],
+    cooldownSeconds: { ...DEFAULT_COOLDOWN_SECONDS },
+    upstreamTimeoutMs: DEFAULT_UPSTREAM_TIMEOUT_MS,
+    logPath: DEFAULT_LOG_PATH,
+    modelRules: defaultModelRules(),
+    customProviders: [],
+  };
+}
+
+function normalizeGatewaySettings(raw) {
+  const base = defaultGatewaySettings();
+  if (!raw || typeof raw !== "object") return base;
+  base.customProviders = normalizeCustomProviders(raw.customProviders);
+  const allNames = [...baseProviderNames(), ...base.customProviders.map((entry) => entry.name)];
+  const order = Array.isArray(raw.providerOrder)
+    ? raw.providerOrder.filter((name, index, list) => allNames.includes(name) && list.indexOf(name) === index)
+    : [];
+  for (const name of allNames) if (!order.includes(name)) order.push(name);
+  base.providerOrder = order;
+  if (Array.isArray(raw.disabledProviders)) {
+    base.disabledProviders = raw.disabledProviders.filter((name, index, list) => allNames.includes(name) && list.indexOf(name) === index);
+  }
+  if (raw.cooldownSeconds && typeof raw.cooldownSeconds === "object") {
+    for (const kind of COOLDOWN_KINDS) {
+      const value = Number(raw.cooldownSeconds[kind]);
+      if (Number.isFinite(value) && value >= 0 && value <= 86400) base.cooldownSeconds[kind] = value;
+    }
+  }
+  const timeout = Number(raw.upstreamTimeoutMs);
+  if (Number.isFinite(timeout) && timeout >= 1000 && timeout <= 600000) base.upstreamTimeoutMs = Math.round(timeout);
+  if (typeof raw.logPath === "string" && raw.logPath.trim()) base.logPath = raw.logPath.trim();
+  base.modelRules = normalizeModelRules(raw.modelRules, allNames);
+  return base;
+}
+
+function loadGatewaySettings() {
+  try { return normalizeGatewaySettings(JSON.parse(fs.readFileSync(SETTINGS_PATH, "utf8"))); }
+  catch { return defaultGatewaySettings(); }
+}
+
+function saveGatewaySettings() {
+  try { fs.writeFileSync(SETTINGS_PATH, JSON.stringify(SETTINGS, null, 2) + "\n", { mode: 0o600 }); } catch {}
+}
+
+function applyRuntimeSettings() {
+  LOG_PATH = SETTINGS.logPath || DEFAULT_LOG_PATH;
+  try { fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true }); } catch {}
+}
+
+function rebuildProviders() {
+  providers = [
+    ...baseProviders,
+    ...(SETTINGS.customProviders || []).map(customProviderDefinition),
+  ];
+}
+
+SETTINGS = loadGatewaySettings();
+rebuildProviders();
+applyRuntimeSettings();
+
+function orderedProviders() {
+  return SETTINGS.providerOrder.map((name) => providers.find((provider) => provider.name === name)).filter(Boolean);
+}
+
+function cooldownMs(kind) {
+  const seconds = Number(SETTINGS?.cooldownSeconds?.[kind]);
+  return (Number.isFinite(seconds) && seconds >= 0 ? seconds : DEFAULT_COOLDOWN_SECONDS[kind]) * 1000;
+}
+
+function upstreamTimeoutMs() {
+  return Number(SETTINGS?.upstreamTimeoutMs || DEFAULT_UPSTREAM_TIMEOUT_MS);
+}
+
+function activeCooldownUntil(name) {
+  const until = cooldowns.get(name);
+  return Number.isFinite(until) && until > Date.now() ? new Date(until).toISOString() : null;
+}
+
+function gatewaySettingsResponse() {
+  return {
+    settings: {
+      providerOrder: [...SETTINGS.providerOrder],
+      disabledProviders: [...SETTINGS.disabledProviders],
+      cooldownSeconds: { ...SETTINGS.cooldownSeconds },
+      upstreamTimeoutMs: SETTINGS.upstreamTimeoutMs,
+      logPath: SETTINGS.logPath,
+      modelRules: JSON.parse(JSON.stringify(SETTINGS.modelRules)),
+      customProviders: SETTINGS.customProviders.map((entry) => ({ ...entry })),
+    },
+    providerNames: providers.map((provider) => provider.name),
+    providers: orderedProviders().map((provider) => ({
+      name: provider.name,
+      configured: Boolean(provider.key),
+      enabled: !SETTINGS.disabledProviders.includes(provider.name),
+      cooldownUntil: activeCooldownUntil(provider.name),
+      custom: Boolean(provider.custom),
+      apiKeyEnv: provider.apiKeyEnv || null,
+    })),
+  };
+}
 
 function log(entry) {
   const line = JSON.stringify({ ts: new Date().toISOString(), ...entry });
@@ -261,7 +470,8 @@ async function handleChat(req, res) {
     return writeJson(res, 429, { error: { type: "budget_exceeded", message: `Gateway budget exceeded: ${budgetReason}`, budget, limits: BUDGET_LIMITS } });
   }
 
-  for (const provider of providers) {
+  for (const provider of orderedProviders()) {
+    if (SETTINGS.disabledProviders.includes(provider.name)) { attempts.push({ provider: provider.name, skipped: "disabled" }); continue; }
     if (!provider.key) {
       attempts.push({ provider: provider.name, skipped: "missing_key" });
       continue;
@@ -275,9 +485,9 @@ async function handleChat(req, res) {
       continue;
     }
     const mappedModel = provider.selectModel(requestedModel);
-    const upstreamBody = { ...body, model: mappedModel };
+    const upstreamBody = withDeepSeekReasoning({ ...body, model: mappedModel }, provider.name);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), upstreamTimeoutMs());
     let upstream;
     try {
       upstream = await fetch(provider.url, {
@@ -297,7 +507,7 @@ async function handleChat(req, res) {
       clearTimeout(timer);
       const msg = err instanceof Error ? err.message : String(err);
       attempts.push({ provider: provider.name, model: mappedModel, error: msg.slice(0, 200) });
-      setCooldown(provider.name, provider.cooldownMs.network);
+      setCooldown(provider.name, cooldownMs("networkError"));
       log({ event: "upstream_error", provider: provider.name, requestedModel, mappedModel, error: msg.slice(0, 200), ms: Date.now() - started });
       continue;
     }
@@ -308,9 +518,9 @@ async function handleChat(req, res) {
       let snippet = "";
       try { snippet = (await upstream.text()).slice(0, 400); } catch {}
       attempts.push({ provider: provider.name, model: mappedModel, status: upstream.status, error: snippet });
-      if ([429, 402].includes(upstream.status)) setCooldown(provider.name, retryMs || provider.cooldownMs.rateLimit);
-      else if ([401, 403].includes(upstream.status)) setCooldown(provider.name, provider.cooldownMs.auth);
-      else if (upstream.status >= 500) setCooldown(provider.name, provider.cooldownMs.network);
+      if ([429, 402].includes(upstream.status)) setCooldown(provider.name, retryMs || cooldownMs("rateLimit"));
+      else if ([401, 403].includes(upstream.status)) setCooldown(provider.name, cooldownMs("authError"));
+      else if (upstream.status >= 500) setCooldown(provider.name, cooldownMs("networkError"));
       log({ event: "upstream_http_error", provider: provider.name, requestedModel, mappedModel, status: upstream.status, ms: Date.now() - started });
       continue;
     }
@@ -349,6 +559,46 @@ async function handleChat(req, res) {
   writeJson(res, 502, { error: { message: "All configured providers failed", attempts } });
 }
 
+
+function withDeepSeekReasoning(body, providerName) {
+  if (providerName !== "deepseek" || !Array.isArray(body.messages)) return body;
+  return {
+    ...body,
+    messages: body.messages.map((message) => {
+      if (!message || message.role !== "assistant") return message;
+      if (!Array.isArray(message.tool_calls) || message.tool_calls.length === 0) return message;
+      if (message.reasoning_content !== undefined) return message;
+      return { ...message, reasoning_content: "" };
+    }),
+  };
+}
+
+function parseDsmlToolCalls(text) {
+  const calls = [];
+  if (typeof text !== "string" || !text.includes("DSML")) return calls;
+  const blockRe = /<\uFF5C\uFF5CDSML\uFF5C\uFF5C calls>([\s\S]*?)<\/\uFF5C\uFF5CDSML\uFF5C\uFF5C calls>/g;
+  for (const block of text.matchAll(blockRe)) {
+    const inner = block[1];
+    const invokeRe = /<\uFF5C\uFF5CDSML\uFF5C\uFF5C invoke name="([^"]+)">([\s\S]*?)<\/\uFF5C\uFF5CDSML\uFF5C\uFF5C invoke>/g;
+    for (const inv of inner.matchAll(invokeRe)) {
+      const name = inv[1];
+      const paramsText = inv[2];
+      const args = {};
+      const paramRe = /<\uFF5C\uFF5CDSML\uFF5C\uFF5C parameter name="([^"]+)"(?: string="(true|false)")?>([\s\S]*?)<\/\uFF5C\uFF5CDSML\uFF5C\uFF5C parameter>/g;
+      for (const param of paramsText.matchAll(paramRe)) {
+        const key = param[1];
+        const isString = param[2] !== "false";
+        let value = param[3];
+        if (!isString) {
+          try { value = JSON.parse(value); } catch {}
+        }
+        args[key] = value;
+      }
+      calls.push({ name, arguments: JSON.stringify(args) });
+    }
+  }
+  return calls;
+}
 
 function contentToText(content) {
   if (typeof content === "string") return content;
@@ -417,13 +667,21 @@ function chatToResponse(chatJson, requestedModel, body) {
   const choice = Array.isArray(chatJson.choices) ? chatJson.choices[0] : null;
   const message = choice?.message || {};
   const output = [];
-  if (typeof message.content === "string" && message.content.length > 0) {
+  let dsmlCalls = [];
+  let messageContent = message.content;
+  if ((!Array.isArray(message.tool_calls) || message.tool_calls.length === 0) && typeof messageContent === "string" && messageContent.includes("DSML")) {
+    dsmlCalls = parseDsmlToolCalls(messageContent);
+    if (dsmlCalls.length) {
+      messageContent = messageContent.replace(/<\uFF5C\uFF5CDSML\uFF5C\uFF5C calls>[\s\S]*?<\/\uFF5C\uFF5CDSML\uFF5C\uFF5C calls>/g, "").trim();
+    }
+  }
+  if (typeof messageContent === "string" && messageContent.length > 0) {
     output.push({
       id: `msg_${randomUUID().replace(/-/g, "")}`,
       type: "message",
       status: "completed",
       role: "assistant",
-      content: [{ type: "output_text", text: message.content, annotations: [] }],
+      content: [{ type: "output_text", text: messageContent, annotations: [] }],
     });
   }
   if (Array.isArray(message.tool_calls)) {
@@ -437,6 +695,16 @@ function chatToResponse(chatJson, requestedModel, body) {
         arguments: tc.function?.arguments || "{}",
       });
     }
+  }
+  for (const call of dsmlCalls) {
+    output.push({
+      id: `fc_${randomUUID().replace(/-/g, "")}`,
+      type: "function_call",
+      status: "completed",
+      call_id: `call_${randomUUID().replace(/-/g, "")}`,
+      name: call.name || "",
+      arguments: call.arguments || "{}",
+    });
   }
   if (!output.length) {
     output.push({ id: `msg_${randomUUID().replace(/-/g, "")}`, type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: "", annotations: [] }] });
@@ -525,14 +793,15 @@ async function handleResponses(req, res) {
     return writeJson(res, 429, { error: { type: "budget_exceeded", message: `Gateway budget exceeded: ${budgetReason}`, budget, limits: BUDGET_LIMITS } });
   }
 
-  for (const provider of providers) {
+  for (const provider of orderedProviders()) {
+    if (SETTINGS.disabledProviders.includes(provider.name)) { attempts.push({ provider: provider.name, skipped: "disabled" }); continue; }
     if (!provider.key) { attempts.push({ provider: provider.name, skipped: "missing_key" }); continue; }
     if (isCoolingDown(provider.name)) { attempts.push({ provider: provider.name, skipped: "cooldown" }); continue; }
     if (provider.pricing && costBudgetBlocked()) { attempts.push({ provider: provider.name, skipped: "budget_exceeded" }); continue; }
     const mappedModel = provider.selectModel(requestedModel);
-    const upstreamBody = { ...chatBodyBase, model: mappedModel };
+    const upstreamBody = withDeepSeekReasoning({ ...chatBodyBase, model: mappedModel }, provider.name);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), upstreamTimeoutMs());
     let upstream;
     try {
       upstream = await fetch(provider.url, {
@@ -545,7 +814,7 @@ async function handleResponses(req, res) {
       clearTimeout(timer);
       const msg = err instanceof Error ? err.message : String(err);
       attempts.push({ provider: provider.name, model: mappedModel, error: msg.slice(0, 200) });
-      setCooldown(provider.name, provider.cooldownMs.network);
+      setCooldown(provider.name, cooldownMs("networkError"));
       log({ event: "responses_upstream_error", provider: provider.name, requestedModel, mappedModel, error: msg.slice(0, 200), ms: Date.now() - started });
       continue;
     }
@@ -555,9 +824,9 @@ async function handleResponses(req, res) {
       let snippet = "";
       try { snippet = (await upstream.text()).slice(0, 400); } catch {}
       attempts.push({ provider: provider.name, model: mappedModel, status: upstream.status, error: snippet });
-      if ([429, 402].includes(upstream.status)) setCooldown(provider.name, retryMs || provider.cooldownMs.rateLimit);
-      else if ([401, 403].includes(upstream.status)) setCooldown(provider.name, provider.cooldownMs.auth);
-      else if (upstream.status >= 500) setCooldown(provider.name, provider.cooldownMs.network);
+      if ([429, 402].includes(upstream.status)) setCooldown(provider.name, retryMs || cooldownMs("rateLimit"));
+      else if ([401, 403].includes(upstream.status)) setCooldown(provider.name, cooldownMs("authError"));
+      else if (upstream.status >= 500) setCooldown(provider.name, cooldownMs("networkError"));
       log({ event: "responses_upstream_http_error", provider: provider.name, requestedModel, mappedModel, status: upstream.status, ms: Date.now() - started });
       continue;
     }
@@ -585,7 +854,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === "/healthz" && req.method === "GET") {
       return writeJson(res, 200, {
         ok: true,
-        providers: providers.map((p) => ({ name: p.name, configured: Boolean(p.key), cooldownUntil: cooldowns.get(p.name) && cooldowns.get(p.name) > Date.now() ? new Date(cooldowns.get(p.name)).toISOString() : null })),
+        providers: orderedProviders().map((p) => ({ name: p.name, configured: Boolean(p.key), enabled: !SETTINGS.disabledProviders.includes(p.name), cooldownUntil: activeCooldownUntil(p.name) })),
         counters,
         budget,
         budgetLimits: BUDGET_LIMITS,
@@ -599,6 +868,65 @@ const server = http.createServer(async (req, res) => {
     }
     if (!checkAuth(req)) {
       return writeJson(res, 401, { error: { message: "Unauthorized" } });
+    }
+    if (url.pathname === "/admin/settings" && req.method === "GET") {
+      return writeJson(res, 200, gatewaySettingsResponse());
+    }
+    if (url.pathname === "/admin/settings" && req.method === "PUT") {
+      try {
+        const parsed = JSON.parse((await readBody(req)) || "{}");
+        SETTINGS = normalizeGatewaySettings({ ...SETTINGS, ...parsed });
+        rebuildProviders();
+        applyRuntimeSettings();
+        saveGatewaySettings();
+        log({ event: "settings_updated", providerOrder: SETTINGS.providerOrder, disabledProviders: SETTINGS.disabledProviders, cooldownSeconds: SETTINGS.cooldownSeconds, upstreamTimeoutMs: SETTINGS.upstreamTimeoutMs, logPath: SETTINGS.logPath, customProviders: SETTINGS.customProviders.map((entry) => entry.name) });
+        return writeJson(res, 200, gatewaySettingsResponse());
+      } catch (err) {
+        return writeJson(res, 400, { error: { message: err instanceof Error ? err.message : "Invalid settings" } });
+      }
+    }
+    if (url.pathname === "/admin/cooldowns/clear" && req.method === "POST") {
+      try {
+        const raw = await readBody(req);
+        const parsed = raw ? JSON.parse(raw) : {};
+        const providerName = typeof parsed.provider === "string" ? parsed.provider : null;
+        if (providerName) {
+          if (!providers.some((provider) => provider.name === providerName)) throw new Error("Unknown provider");
+          cooldowns.delete(providerName);
+          log({ event: "cooldown_cleared", provider: providerName });
+        } else {
+          cooldowns.clear();
+          log({ event: "cooldowns_cleared" });
+        }
+        return writeJson(res, 200, gatewaySettingsResponse());
+      } catch (err) {
+        return writeJson(res, 400, { error: { message: err instanceof Error ? err.message : "Invalid request" } });
+      }
+    }
+    if (url.pathname === "/admin/budget/reset" && req.method === "POST") {
+      try {
+        const raw = await readBody(req);
+        const parsed = raw ? JSON.parse(raw) : {};
+        const scope = ["day", "month", "all"].includes(parsed.scope) ? parsed.scope : "day";
+        budget = loadBudget();
+        if (scope === "day" || scope === "all") {
+          budget.day = todayKey();
+          budget.dailyRequests = 0;
+          budget.dailyTokens = 0;
+          budget.dailyCostUsd = 0;
+        }
+        if (scope === "month" || scope === "all") {
+          budget.month = monthKey();
+          budget.monthlyRequests = 0;
+          budget.monthlyTokens = 0;
+          budget.monthlyCostUsd = 0;
+        }
+        saveBudget();
+        log({ event: "budget_counters_reset", scope });
+        return writeJson(res, 200, { limits: BUDGET_LIMITS, usage: budget });
+      } catch (err) {
+        return writeJson(res, 400, { error: { message: err instanceof Error ? err.message : "Invalid reset request" } });
+      }
     }
     if (url.pathname === "/admin/budget" && req.method === "GET") {
       budget = loadBudget();
@@ -643,5 +971,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  log({ event: "started", host: HOST, port: PORT, providers: providers.map((p) => p.name) });
+  log({ event: "started", host: HOST, port: PORT, providers: orderedProviders().map((p) => p.name) });
 });

@@ -9,6 +9,9 @@ It exposes:
 - `GET /v1/models`
 - `GET /healthz`
 - `GET /admin` — token-protected browser UI to view usage and edit budget limits live (`/admin/budget` GET/PUT)
+- `GET/PUT /admin/settings` — provider order, enabled/disabled providers, cooldown durations, upstream timeout, log path, model mapping rules, and custom OpenAI-compatible providers
+- `POST /admin/cooldowns/clear` — clear one provider or all active cooldowns
+- `POST /admin/budget/reset` — reset daily/monthly gateway usage counters
 
 Keys stay in environment variables. The gateway binds to `127.0.0.1` and requires a bearer token.
 
@@ -104,6 +107,8 @@ For OpenAI Chat Completions clients, use `routing.protocol: "chat"` and a compat
 - Enforces persisted daily/monthly request, token and estimated-cost budgets; returns HTTP `429` with `budget_exceeded` when exceeded.
 - Admins can view usage and update limits at `/admin` (enter the gateway token); changes persist to `budget-limits.json` and apply without restart. Environment/config values provide defaults, persisted limits override them on restart.
 - `x-opencode-session` is forwarded/generated automatically when `sendSessionHeader` is enabled.
+- Responses API translation parses DeepSeek DSML tool-call text into proper `function_call` output items and replays `reasoning_content` placeholders on DeepSeek tool turns.
+- Operator settings persist to `gateway-settings.json` next to `config.json` (override path with `GATEWAY_SETTINGS_PATH`).
 
 ## systemd user service
 
